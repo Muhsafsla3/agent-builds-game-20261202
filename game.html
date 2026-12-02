@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>EMBER DASH — a tiny neon endless runner</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0616; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; background: #1a0b2e; }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<script>
+"use strict";
+/* EMBER DASH — a tiny neon endless runner, built from one prompt.
+   One file, no dependencies, no network. Demo/autopilot: open game.html?demo=1 */
+const W = 960, H = 540, GROUND_Y = 470;
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const params = new URLSearchParams(location.search);
+const DEMO = params.get("demo") === "1";
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = DEMO ? mulberry32(20261202) : Math.random;
+
+const GRAV = 2200, JUMP_V = -780, DJUMP_V = -700;
+const BASE_SPEED = 250, SPEED_PER_LEVEL = 18, MAX_SPEED = 520, LEVEL_EVERY = 15;
+
+const player = { x: 140, y: GROUND_Y - 34, w: 30, h: 34, vy: 0, grounded: true, jumps: 0, invuln: 0, lives: 3 };
+let state = "title"; // title | playing | over
+let time = 0, distance = 0, score = 0, orbPoints = 0, combo = 0, bestCombo = 0;
+let obstacles = [], orbs = [], parts = [], embers = [];
+let spawnDist = 0, demoStartTimer = 0;
+let flash = 0, shake = 0;
+
+function level() { return Math.floor(time / LEVEL_EVERY) + 1; }
+function speed() { return Math.min(BASE_SPEED + (level() - 1) * SPEED_PER_LEVEL, MAX_SPEED); }
+
+function reset() {
+  player.y = GROUND_Y - 34; player.vy = 0; player.grounded = true;
+  player.jumps = 0; player.invuln = 0; player.lives = 3;
+  time = 0; distance = 0; score = 0; orbPoints = 0; combo = 0; bestCombo = 0;
+  obstacles = []; orbs = []; parts = []; embers = [];
+  spawnDist = 0; flash = 0; shake = 0;
+}
+
+function spawnObstacle() {
+  const s = speed();
+  const kind = rng();
+  const x = W + 40;
+  if (kind < 0.38) { // lava gap (hole in the ground)
+    const w = 70 + rng() * 60;
+    obstacles.push({ type: "gap", x, w, passed: false });
+  } else if (kind < 0.72) { // spike cluster
+    const n = 1 + Math.floor(rng() * 3);
+    const h = 26 + rng() * 14;
+    obstacles.push({ type: "spikes", x, w: n * 22, n, h, passed: false });
+  } else { // orb arc (no danger, just points)
+    const n = 3 + Math.floor(rng() * 3);
+    const baseY = GROUND_Y - 90 - rng() * 60;
+    for (let i = 0; i < n; i++) {
+      orbs.push({ x: x + i * 34, y: baseY - Math.sin((i / (n - 1)) * Math.PI) * 46, r: 11, taken: false });
+    }
+  }
+}
+
+function spawnOrbRow(x) {
+  const n = 3 + Math.floor(rng() * 2);
+  const baseY = GROUND_Y - 80 - rng() * 70;
+  for (let i = 0; i < n; i++) orbs.push({ x: x + i * 34, y: baseY, r: 11, taken: false });
+}
+
+function burst(x, y, color, n, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2, v = spd * (0.4 + rng() * 0.8);
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60, life: 0.5 + rng() * 0.4, t: 0, color, r: 2 + rng() * 3 });
+  }
+}
+
+function doJump() {
+  if (state === "title") { state = "playing"; return; }
+  if (state === "over") { reset(); state = "playing"; return; }
+  if (player.grounded) { player.vy = JUMP_V; player.grounded = false; player.jumps = 1; burst(player.x + 15, GROUND_Y, "#ff9a3d", 6, 120); }
+  else if (player.jumps < 2) { player.vy = DJUMP_V; player.jumps = 2; burst(player.x + 15, player.y + 30, "#ffb347", 8, 140); }
+}
+
+function hurt() {
+  if (player.invuln > 0 || state !== "playing") return;
+  player.lives -= 1; combo = 0; flash = 0.35; shake = 0.3;
+  burst(player.x + 15, player.y + 17, "#ff3b30", 22, 260);
+  if (player.lives <= 0) { state = "over"; burst(player.x + 15, player.y + 17, "#ffd166", 30, 300); }
+  else { player.invuln = 1.0; }
+}
+
+function fellInLava() {
+  if (player.invuln > 0 || state !== "playing") return;
+  player.lives -= 1; combo = 0; flash = 0.35; shake = 0.3;
+  burst(player.x + 15, GROUND_Y + 10, "#ff6a00", 26, 280);
+  player.y = GROUND_Y - 34; player.vy = 0; player.grounded = true; player.jumps = 0;
+  if (player.lives <= 0) state = "over";
+  else player.invuln = 1.2;
+}
+
+function update(dt) {
+  if (state === "title") {
+    if (DEMO) { demoStartTimer += dt; if (demoStartTimer > 0.6) state = "playing"; }
+    updateAmbient(dt);
+    return;
+  }
+  if (state === "over") { updateAmbient(dt); updateParts(dt); return; }
+  time += dt;
+  const sp = speed();
+  distance += sp * dt;
+  score = Math.floor(distance / 10) + orbPoints;
+
+  // player physics
+  player.vy += GRAV * dt;
+  player.y += player.vy * dt;
+  if (player.invuln > 0) player.invuln -= dt;
+  if (flash > 0) flash -= dt;
+  if (shake > 0) shake -= dt;
+  if (player.y + player.h >= GROUND_Y) {
+    const overGap = obstacles.some(o => o.type === "gap" && player.x + player.w > o.x + 6 && player.x < o.x + o.w - 6);
+    if (overGap) {
+      // no ground underfoot: keep falling into the lava pit
+      player.grounded = false;
+      if (player.y + player.h > GROUND_Y + 46) fellInLava();
+    } else {
+      player.y = GROUND_Y - player.h; player.vy = 0;
+      if (!player.grounded) burst(player.x + 15, GROUND_Y, "#ff9a3d", 4, 90);
+      player.grounded = true; player.jumps = 0;
+    }
+  } else if (player.vy !== 0) player.grounded = false;
+
+  // spawn by distance travelled (keeps spacing fair at any speed)
+  spawnDist += sp * dt;
+  if (spawnDist > 250 + rng() * 40) {
+    spawnObstacle();
+    if (rng() < 0.45) spawnOrbRow(W + 220 + rng() * 120);
+    spawnDist = 0;
+  }
+
+  // move world
+  for (const o of obstacles) o.x -= sp * dt;
+  for (const o of orbs) o.x -= sp * dt;
+  obstacles = obstacles.filter(o => o.x + o.w > -80);
+  orbs = orbs.filter(o => o.x > -40 && !o.taken);
+
+  // spike collision
+  if (player.invuln <= 0) {
+    for (const o of obstacles) {
+      if (o.type !== "spikes") continue;
+      const px1 = player.x + 4, px2 = player.x + player.w - 4, py1 = player.y + 4, py2 = player.y + player.h - 2;
+      if (px2 > o.x + 4 && px1 < o.x + o.w - 4 && py2 > GROUND_Y - o.h + 6 && py1 < GROUND_Y) { hurt(); break; }
+    }
+  }
+  // orb collection
+  for (const o of orbs) {
+    if (o.taken) continue;
+    const dx = (o.x) - (player.x + player.w / 2), dy = o.y - (player.y + player.h / 2);
+    if (dx * dx + dy * dy < (o.r + 16) * (o.r + 16)) {
+      o.taken = true; combo += 1; bestCombo = Math.max(bestCombo, combo);
+      const pts = 10 * (combo >= 5 ? 2 : 1);
+      orbPoints += pts;
+      burst(o.x, o.y, "#ffd166", 10, 160);
+    }
+  }
+  // missed orb resets combo
+  for (const o of orbs) if (!o.taken && o.x < player.x - 20) { combo = 0; }
+
+  // autopilot (demo)
+  if (DEMO) autopilot();
+  updateAmbient(dt);
+  updateParts(dt);
+}
+
+function updateAmbient(dt) {
+  if (rng() < dt * 22) embers.push({ x: rng() * W, y: H, vy: -(30 + rng() * 60), vx: (rng() - 0.5) * 20, life: 2 + rng() * 2, t: 0, r: 1 + rng() * 2.5 });
+  for (const e of embers) { e.t += dt; e.y += e.vy * dt; e.x += e.vx * dt; }
+  embers = embers.filter(e => e.t < e.life && e.y > GROUND_Y - 160);
+  if (state === "playing") {
+    parts.push({ x: player.x + 6, y: player.y + player.h - 6, vx: -60 - rng() * 60, vy: 20 + rng() * 40, life: 0.35, t: 0, color: "#ff7a18", r: 2 + rng() * 2 });
+  }
+}
+
+function updateParts(dt) {
+  for (const p of parts) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; }
+  parts = parts.filter(p => p.t < p.life);
+}
+
+function autopilot() {
+  const px = player.x + player.w;
+  let threat = null, threatDist = 1e9;
+  for (const o of obstacles) {
+    const d = o.x - px;
+    if (d > -10 && d < threatDist) { threat = o; threatDist = d; }
+  }
+  if (!threat) {
+    // hop for a nearby orb above us
+    for (const o of orbs) {
+      const d = o.x - px;
+      if (d > 0 && d < 110 && o.y < player.y - 20 && player.grounded) { doJump(); return; }
+    }
+    return;
+  }
+  const jumpAt = threat.type === "gap" ? 150 : 135;
+  if (player.grounded && threatDist < jumpAt) doJump();
+  else if (!player.grounded && player.jumps < 2 && threatDist < 85 && threatDist > 0) doJump();
+}
+
+/* ---------- drawing (static layers pre-rendered once for speed) ---------- */
+function makeLayer(w, h, draw) {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  draw(c.getContext("2d"));
+  return c;
+}
+const skyCv = makeLayer(W, GROUND_Y, (g) => {
+  const grad = g.createLinearGradient(0, 0, 0, GROUND_Y);
+  grad.addColorStop(0, "#1a0b2e"); grad.addColorStop(0.45, "#5b1a4d");
+  grad.addColorStop(0.75, "#ff7a18"); grad.addColorStop(1, "#ffd166");
+  g.fillStyle = grad; g.fillRect(0, 0, W, GROUND_Y);
+  const sx = W - 180, sy = 130;
+  const sg = g.createRadialGradient(sx, sy, 10, sx, sy, 120);
+  sg.addColorStop(0, "rgba(255,214,102,0.95)"); sg.addColorStop(0.35, "rgba(255,122,24,0.55)"); sg.addColorStop(1, "rgba(255,122,24,0)");
+  g.fillStyle = sg; g.beginPath(); g.arc(sx, sy, 120, 0, Math.PI * 2); g.fill();
+  g.fillStyle = "#ffd166"; g.beginPath(); g.arc(sx, sy, 46, 0, Math.PI * 2); g.fill();
+});
+function mountainTile(base, amp, harmonics, color) {
+  // ridgeline built from integer harmonics of the 480px tile so it tiles seamlessly
+  return makeLayer(480, GROUND_Y, (g) => {
+    g.fillStyle = color;
+    g.beginPath(); g.moveTo(0, GROUND_Y);
+    for (let x = 0; x <= 480; x += 12) {
+      let h = base;
+      for (const [k, a, ph] of harmonics) h += Math.sin((x / 480) * Math.PI * 2 * k + ph) * a;
+      g.lineTo(x, GROUND_Y - h);
+    }
+    g.lineTo(480, GROUND_Y); g.closePath(); g.fill();
+  });
+}
+const mtn1Cv = mountainTile(150, 40, [[2, 26, 0.7], [5, 14, 2.1]], "#3a1c5e");
+const mtn2Cv = mountainTile(110, 30, [[3, 20, 1.9], [7, 10, 0.3]], "#2a1145");
+const cityCv = makeLayer(240, GROUND_Y, (g) => {
+  for (let bx = 0; bx < 240; bx += 60) {
+    const bh = 60 + (((bx * 7919) % 130) + 130) % 130;
+    const hue = (bx * 37) % 3;
+    g.fillStyle = hue === 0 ? "#241533" : hue === 1 ? "#1d1030" : "#2b1838";
+    g.fillRect(bx + 6, GROUND_Y - bh, 48, bh);
+    g.fillStyle = "rgba(255,209,102,0.85)";
+    for (let wy = GROUND_Y - bh + 10; wy < GROUND_Y - 12; wy += 18) {
+      for (let wx = bx + 12; wx < bx + 46; wx += 14) {
+        if (((wx * 13 + wy * 7) % 5) < 2) g.fillRect(wx, wy, 6, 8);
+      }
+    }
+  }
+});
+function drawSky(d) { ctx.drawImage(skyCv, 0, 0); }
+function drawMountains(d, factor, color, base, amp) {
+  const tile = factor < 0.3 ? mtn1Cv : mtn2Cv;
+  const off = (d * factor) % 480;
+  ctx.drawImage(tile, -off, 0);
+  ctx.drawImage(tile, -off + 480, 0);
+}
+function drawCity(d) {
+  const off = (d * 0.6) % 240;
+  for (let i = 0; i < 5; i++) ctx.drawImage(cityCv, -off + i * 240, 0);
+}
+function drawGround(d) {
+  // lava field below the ground line, with holes where gaps are
+  const t = performance.now() / 1000;
+  ctx.fillStyle = "#3d0d02";
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  // ground segments between gaps
+  const gaps = obstacles.filter(o => o.type === "gap").sort((a, b) => a.x - b.x);
+  let cur = 0;
+  ctx.fillStyle = "#2a0a12";
+  for (const g of gaps) {
+    if (g.x > cur) ctx.fillRect(cur, GROUND_Y, g.x - cur, H - GROUND_Y);
+    // lava pit inside the gap
+    const lg = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+    lg.addColorStop(0, "#ffdd55"); lg.addColorStop(0.4, "#ff7a18"); lg.addColorStop(1, "#c22e00");
+    ctx.fillStyle = lg;
+    ctx.fillRect(g.x, GROUND_Y + 4, g.w, H - GROUND_Y - 4);
+    cur = g.x + g.w;
+  }
+  if (cur < W) { ctx.fillStyle = "#2a0a12"; ctx.fillRect(cur, GROUND_Y, W - cur, H - GROUND_Y); }
+  // wavy lava crust line
+  ctx.strokeStyle = "#ff9a3d"; ctx.lineWidth = 3; ctx.beginPath();
+  for (let x = 0; x <= W; x += 8) {
+    const inGap = gaps.some(g => x > g.x && x < g.x + g.w);
+    const y = GROUND_Y + Math.sin(x * 0.05 + t * 3) * 2.5;
+    if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  // glow dots on the crust
+  ctx.fillStyle = "rgba(255,150,50,0.8)";
+  for (let x = 0; x < W; x += 37) {
+    const inGap = gaps.some(g => x > g.x && x < g.x + g.w);
+    if (!inGap) ctx.fillRect(x, GROUND_Y + 6 + Math.sin(x * 0.11 + t * 2) * 2, 3, 3);
+  }
+}
+function drawSpikes() {
+  for (const o of obstacles) {
+    if (o.type !== "spikes") continue;
+    for (let i = 0; i < o.n; i++) {
+      const x0 = o.x + i * 22;
+      const g = ctx.createLinearGradient(0, GROUND_Y - o.h, 0, GROUND_Y);
+      g.addColorStop(0, "#ff5a3c"); g.addColorStop(1, "#5b0f2e");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.moveTo(x0, GROUND_Y); ctx.lineTo(x0 + 11, GROUND_Y - o.h); ctx.lineTo(x0 + 22, GROUND_Y); ctx.closePath(); ctx.fill();
+    }
+  }
+}
+function drawOrbs() {
+  for (const o of orbs) {
+    if (o.taken) continue;
+    const g = ctx.createRadialGradient(o.x, o.y, 1, o.x, o.y, 16);
+    g.addColorStop(0, "rgba(255,240,170,0.95)"); g.addColorStop(0.4, "rgba(255,180,60,0.7)"); g.addColorStop(1, "rgba(255,120,20,0)");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(o.x, o.y, 16, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffd166"; ctx.beginPath(); ctx.arc(o.x, o.y, o.r - 2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fff3c4"; ctx.beginPath(); ctx.arc(o.x - 3, o.y - 3, 4, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function drawPlayer() {
+  const blink = player.invuln > 0 && Math.floor(performance.now() / 90) % 2 === 0;
+  if (blink) return;
+  const x = player.x, y = player.y;
+  const g = ctx.createRadialGradient(x + 15, y + 12, 2, x + 15, y + 17, 26);
+  g.addColorStop(0, "#fff3c4"); g.addColorStop(0.45, "#ffb347"); g.addColorStop(1, "#ff5a1f");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(x + 15, y - 4);
+  ctx.bezierCurveTo(x + 28, y + 6, x + 30, y + 20, x + 15, y + 34);
+  ctx.bezierCurveTo(x, y + 20, x + 2, y + 6, x + 15, y - 4);
+  ctx.fill();
+  // eyes
+  ctx.fillStyle = "#1a0b2e";
+  ctx.beginPath(); ctx.arc(x + 10, y + 14, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 21, y + 14, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(x + 11, y + 13, 1.2, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 22, y + 13, 1.2, 0, Math.PI * 2); ctx.fill();
+}
+function drawParts() {
+  for (const p of parts) {
+    ctx.globalAlpha = Math.max(0, 1 - p.t / p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const e of embers) {
+    ctx.globalAlpha = Math.max(0, 0.7 * (1 - e.t / e.life));
+    ctx.fillStyle = "#ff9a3d";
+    ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawHUD() {
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.font = "900 34px system-ui, sans-serif";
+  ctx.fillStyle = "rgba(0,0,0,0.35)"; ctx.fillText(String(score), W / 2 + 2, 14);
+  ctx.fillStyle = "#ffffff"; ctx.fillText(String(score), W / 2, 12);
+  // lives (flames, top-left)
+  for (let i = 0; i < 3; i++) {
+    const x = 24 + i * 30, y = 16;
+    ctx.fillStyle = i < player.lives ? "#ffb347" : "rgba(255,255,255,0.25)";
+    ctx.beginPath();
+    ctx.moveTo(x + 8, y - 2);
+    ctx.bezierCurveTo(x + 16, y + 4, x + 17, y + 12, x + 8, y + 18);
+    ctx.bezierCurveTo(x - 1, y + 12, x, y + 4, x + 8, y - 2);
+    ctx.fill();
+  }
+  // level + time (top-right)
+  ctx.textAlign = "right";
+  ctx.font = "700 20px system-ui, sans-serif";
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("LV " + level() + "  •  " + time.toFixed(1) + "s", W - 18, 16);
+  if (combo >= 2) {
+    ctx.textAlign = "center";
+    ctx.font = "900 22px system-ui, sans-serif";
+    ctx.fillStyle = combo >= 5 ? "#ffd166" : "#ffb347";
+    ctx.fillText("COMBO x" + (combo >= 5 ? 2 : 1) + "  (" + combo + ")", W / 2, 52);
+  }
+}
+function drawTitle() {
+  ctx.fillStyle = "rgba(11,6,22,0.45)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = "900 84px system-ui, sans-serif";
+  ctx.fillStyle = "#ff7a18"; ctx.fillText("EMBER DASH", W / 2 + 3, 203);
+  ctx.fillStyle = "#ffd166"; ctx.fillText("EMBER DASH", W / 2, 200);
+  ctx.font = "600 24px system-ui, sans-serif";
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("A tiny neon endless runner — built from one prompt", W / 2, 262);
+  ctx.font = "700 26px system-ui, sans-serif";
+  ctx.fillStyle = "#ffd166";
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText(DEMO ? "DEMO — autopilot on" : "Press SPACE or click to start", W / 2, 320);
+  ctx.font = "500 18px system-ui, sans-serif";
+  ctx.fillStyle = "rgba(255,255,255,0.75)";
+  ctx.fillText("Jump: SPACE / ↑ / click / touch  •  Double jump once  •  3 lives", W / 2, 356);
+}
+function drawOver() {
+  ctx.fillStyle = "rgba(11,6,22,0.55)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = "900 64px system-ui, sans-serif";
+  ctx.fillStyle = "#ff5a3c"; ctx.fillText("GAME OVER", W / 2, 200);
+  ctx.font = "700 34px system-ui, sans-serif";
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("Score: " + score + "   •   Best combo: " + bestCombo, W / 2, 268);
+  ctx.font = "700 24px system-ui, sans-serif";
+  ctx.fillStyle = "#ffd166";
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText("Press R or click to play again", W / 2, 322);
+}
+
+function render() {
+  ctx.save();
+  if (shake > 0) ctx.translate((rng() - 0.5) * 8 * shake * 3, (rng() - 0.5) * 8 * shake * 3);
+  drawSky(distance);
+  drawMountains(distance, 0.2, "#3a1c5e", 150, 40);
+  drawMountains(distance, 0.4, "#2a1145", 110, 30);
+  drawCity(distance);
+  drawGround(distance);
+  drawSpikes();
+  drawOrbs();
+  drawParts();
+  drawPlayer();
+  if (flash > 0) { ctx.fillStyle = "rgba(255,60,40," + (flash * 0.9) + ")"; ctx.fillRect(0, 0, W, H); }
+  ctx.restore();
+  drawHUD();
+  if (state === "title") drawTitle();
+  if (state === "over") drawOver();
+}
+
+let last = performance.now(), acc = 0;
+function frame(now) {
+  let dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  acc += dt;
+  const STEP = 1 / 60;
+  let n = 0;
+  while (acc >= STEP && n < 5) { update(STEP); acc -= STEP; n++; }
+  if (n === 5) acc = 0;
+  render();
+  requestAnimationFrame(frame);
+}
+addEventListener("keydown", (e) => {
+  if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); doJump(); }
+  if ((e.code === "KeyR") && state === "over") { reset(); state = "playing"; }
+});
+addEventListener("pointerdown", () => doJump());
+reset();
+if (params.get("step") === "1") {
+  // deterministic frame-stepping for video capture: no rAF loop.
+  // The capture driver calls window.__ember.step(1) once per video frame.
+  window.__ember = {
+    step(n) { for (let i = 0; i < n; i++) update(1 / 60); render(); },
+    state: () => state, score: () => score, lives: () => player.lives,
+    combo: () => combo, time: () => time,
+  };
+} else {
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
